@@ -6,7 +6,12 @@ Exceptions for the HTTP/2 module.
 """
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from .errors import ErrorCodes
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .events import Event
 
 
 class H2Error(Exception):
@@ -22,6 +27,14 @@ class ProtocolError(H2Error):
 
     #: The error code corresponds to this kind of Protocol Error.
     error_code = ErrorCodes.PROTOCOL_ERROR
+
+    #: Events produced by frames that were fully processed in the same
+    #: :meth:`H2Connection.receive_data <h2.connection.H2Connection.receive_data>`
+    #: call before this error was raised. This lets batch callers retrieve
+    #: the valid event prefix even though the call raises. The frame-wise
+    #: ``receive_frame`` / ``receive_frames`` APIs deliver these events
+    #: directly as frames complete.
+    received_events: list[Event] | None = None
 
 
 class FrameTooLargeError(ProtocolError):

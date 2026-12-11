@@ -11,6 +11,15 @@ dev
 **API Changes (Backward Compatible)**
 
 - Support for Python 3.15 has been added.
+- Added ``H2Connection.receive_frame``, ``H2Connection.receive_frames`` and
+  ``H2Connection.receive_events`` for frame-by-frame reception. Events from
+  frames completed before the first protocol error are now delivered in
+  order exactly once by these entry points regardless of how the incoming
+  byte stream is segmented; the error frame and everything after it produce
+  no further events, while the ``ProtocolError`` and the queued GOAWAY frame
+  remain available. ``H2Connection.receive_data`` keeps its existing behaviour
+  and additionally attaches the events from frames processed before a raised
+  error to the exception as ``received_events``.
 
 **Bugfixes**
 

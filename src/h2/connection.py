@@ -66,7 +66,7 @@ from .utilities import SizeLimitDict, guard_increment_window
 from .windows import WindowManager
 
 if TYPE_CHECKING:  # pragma: no cover
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
     from hpack.struct import Header, HeaderWeaklyTyped
 
@@ -1502,6 +1502,16 @@ class H2Connection:
         """
         Pass some received HTTP/2 data to the connection for handling.
 
+        All complete frames contained in ``data`` are processed in order and
+        the events they trigger are returned as a single list. If a frame
+        causes a :class:`ProtocolError <h2.exceptions.ProtocolError>` after
+        earlier frames in the same call have already been processed, the
+        events from those earlier frames are attached to the raised exception
+        as ``received_events`` (in delivery order). The frame-wise
+        :meth:`receive_frame` and :meth:`receive_frames` entry points deliver
+        those events directly as each frame completes, so the valid event
+        prefix before the first error is always available.
+
         :param data: The data received from the remote peer on the network.
         :type data: An object implementing the buffer protocol.
         :returns: A list of events that the remote peer triggered by sending
@@ -1512,12 +1522,176 @@ class H2Connection:
         )
 
         events: list[Event] = []
-        self.incoming_buffer.add_data(data)
-        self.incoming_buffer.max_frame_size = self.max_inbound_frame_size
+        self._add_received_data(data)
 
         try:
-            for frame in self.incoming_buffer:
-                events.extend(self._receive_frame(frame))
+            while True:
+                frame = self._next_received_frame()
+                if frame is None:
+                    break
+                events.extend(self._process_received_frame(frame))
+        except ProtocolError as e:
+            # The frames fully processed before the failing frame produced
+            # exactly these events. Expose the prefix on the exception so
+            # that batch callers do not have to split their reads to keep
+            # hold of it.
+            e.received_events = events
+            raise
+
+        return events
+
+    def receive_frame(self, data: Buffer | Frame | None = None) -> list[Event]:
+        """
+        Receive data and process at most one complete HTTP/2 frame.
+
+        This is the frame-by-frame counterpart to :meth:`receive_data`. When
+        ``data`` is a byte-like buffer it is appended to the receive buffer,
+        the next complete frame is parsed, and that single frame is handled
+        with the same error semantics as :meth:`receive_data`; the events it
+        triggered are returned. When ``data`` is already a parsed
+        :class:`Frame <hyperframe.frame.Frame>` (for example one obtained
+        from :class:`~h2.frame_buffer.FrameBuffer`), it is handled directly.
+
+        Events are returned directly and are not retained on the connection,
+        so every completed event is delivered exactly once.
+
+        If a byte buffer does not yet contain a complete frame (for example
+        because it ended in the middle of a frame header or body), an empty
+        list is returned and the buffered bytes are kept for the next call.
+        Calling this method repeatedly (with more data, or with no argument
+        to drain data already buffered) therefore processes frames strictly
+        in wire order, and feeding the same byte stream in any segmentation
+        produces the same sequence of event lists.
+
+        When a frame violates the protocol, the same
+        :class:`ProtocolError <h2.exceptions.ProtocolError>` as in
+        :meth:`receive_data` is raised after the connection has been
+        terminated and a GOAWAY frame has been queued for sending (retrieve
+        it with :meth:`data_to_send`). Events from frames processed by
+        earlier calls have already been delivered and remain available to
+        the caller; no frame after the failing one is processed.
+
+        .. versionadded:: 4.5.0
+
+        :param data: The data received from the remote peer on the network,
+            a parsed frame, or ``None`` to process the next frame already
+            buffered.
+        :type data: An object implementing the buffer protocol, a
+            :class:`~hyperframe.frame.Frame`, or ``None``
+        :returns: The events triggered by the processed frame, or an empty
+            list if no complete frame was available.
+        :rtype: list[Event]
+        """
+        self.config.logger.trace(
+            "Process one received frame. Received data: %r", data,
+        )
+
+        if isinstance(data, Frame):
+            return self._process_received_frame(data)
+
+        self._add_received_data(data)
+        frame = self._next_received_frame()
+        if frame is None:
+            return []
+        return self._process_received_frame(frame)
+
+    def receive_frames(self, data: Buffer) -> Iterator[list[Event]]:
+        """
+        Feed received data and iterate over the events of each complete frame.
+
+        The returned generator yields one list of events per complete frame
+        in wire order (a HEADERS block and its CONTINUATION frames are
+        presented as a single frame, as in :meth:`receive_data`). Each list
+        is the exact return value that :meth:`receive_frame` would produce
+        for that frame, including an empty list when a frame triggers no
+        public event.
+
+        Frames that are not yet complete remain buffered, so the same input
+        yields the same per-frame event lists regardless of how the bytes
+        are segmented across calls. If a frame causes a protocol error, the
+        generator raises the corresponding
+        :class:`ProtocolError <h2.exceptions.ProtocolError>` (after queueing
+        the terminating GOAWAY); every list yielded before the raise has
+        already been delivered exactly once, and no later frame produces
+        events.
+
+        .. versionadded:: 4.5.0
+
+        :param data: The data received from the remote peer on the network.
+        :type data: An object implementing the buffer protocol.
+        :returns: A generator of per-frame event lists.
+        :rtype: collections.abc.Iterator[list[Event]]
+        """
+        self.config.logger.trace(
+            "Iterate received frames. Received data: %r", data,
+        )
+
+        self._add_received_data(data)
+        while True:
+            frame = self._next_received_frame()
+            if frame is None:
+                return
+            yield self._process_received_frame(frame)
+
+    def receive_events(self, data: Buffer) -> Iterator[Event]:
+        """
+        Feed received data and iterate over all triggered events in order.
+
+        This is the flattened form of :meth:`receive_frames`: every event
+        produced by each complete frame is yielded exactly once, in the
+        same order in which :meth:`receive_data` would return them. Partial
+        frames stay buffered and protocol errors are raised exactly as in
+        :meth:`receive_frames`, after the valid event prefix has been
+        yielded.
+
+        .. versionadded:: 4.5.0
+
+        :param data: The data received from the remote peer on the network.
+        :type data: An object implementing the buffer protocol.
+        :returns: A generator of :class:`Event <h2.events.Event>` objects.
+        :rtype: collections.abc.Iterator[Event]
+        """
+        for frame_events in self.receive_frames(data):
+            yield from frame_events
+
+    def _add_received_data(self, data: Buffer | None) -> None:
+        """
+        Append received bytes to the frame buffer and apply the inbound frame
+        size limit. ``data=None`` only refreshes the configured limit.
+        """
+        if data is not None:
+            self.incoming_buffer.add_data(data)
+        self.incoming_buffer.max_frame_size = self.max_inbound_frame_size
+
+    def _next_received_frame(self) -> Frame | None:
+        """
+        Pull the next complete frame from the incoming frame buffer.
+
+        Returns ``None`` when the buffer does not yet hold a complete frame.
+        Frame parsing errors are translated into the connection-level
+        protocol error handling used by the public receive entry points.
+        """
+        try:
+            return next(self.incoming_buffer)
+        except StopIteration:
+            return None
+        except InvalidPaddingError as e:
+            self._terminate_connection(ErrorCodes.PROTOCOL_ERROR)
+            msg = "Received frame with invalid padding."
+            raise ProtocolError(msg) from e
+        except ProtocolError as e:
+            # For whatever reason, parsing the frame caused a protocol error.
+            # Prepare to emit a GoAway frame before throwing the exception
+            # up further. No need for an event: the exception will do fine.
+            self._terminate_connection(e.error_code)
+            raise
+
+    def _process_received_frame(self, frame: Frame) -> list[Event]:
+        """
+        Dispatch one parsed frame and apply the shared receive-error handling.
+        """
+        try:
+            return self._receive_frame(frame)
         except InvalidPaddingError as e:
             self._terminate_connection(ErrorCodes.PROTOCOL_ERROR)
             msg = "Received frame with invalid padding."
@@ -1529,8 +1703,6 @@ class H2Connection:
             # do fine.
             self._terminate_connection(e.error_code)
             raise
-
-        return events
 
     def _receive_frame(self, frame: Frame) -> list[Event]:
         """
