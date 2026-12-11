@@ -110,6 +110,18 @@ Protocol Errors
    :show-inheritance:
    :members:
 
+.. autoclass:: h2.exceptions.IncompleteInputError
+   :show-inheritance:
+   :members:
+
+.. autoclass:: h2.exceptions.IncompleteFrameError
+   :show-inheritance:
+   :members:
+
+.. autoclass:: h2.exceptions.IncompleteHeaderBlockError
+   :show-inheritance:
+   :members:
+
 .. autoclass:: h2.exceptions.FrameTooLargeError
    :show-inheritance:
    :members:

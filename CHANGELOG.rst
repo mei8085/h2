@@ -11,6 +11,17 @@ dev
 **API Changes (Backward Compatible)**
 
 - Support for Python 3.15 has been added.
+- Add ``H2Connection.receive_end_of_input()`` to signal that no more inbound
+  data will arrive. It lets h2 decide whether the input ended at a frame
+  boundary instead of leaving a partially received frame or an unterminated
+  header block pending forever. Complete input ends normally (processing any
+  buffered complete frames); truncated input raises ``IncompleteInputError``,
+  with the subclasses ``IncompleteFrameError`` and
+  ``IncompleteHeaderBlockError`` distinguishing a partially received frame
+  from a header block that never received ``END_HEADERS``. The error reports
+  the offset of the first missing byte and the affected stream ID. Repeated
+  calls do not deliver events twice, and after the input has ended further
+  inbound data is ignored instead of being buffered.
 
 **Bugfixes**
 

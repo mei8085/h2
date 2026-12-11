@@ -1507,14 +1507,135 @@ class H2Connection:
         :returns: A list of events that the remote peer triggered by sending
             this data.
         """
+        if self.incoming_buffer.input_ended:
+            # The caller has already declared (via
+            # :meth:`receive_end_of_input
+            # <h2.connection.H2Connection.receive_end_of_input>`) that no more
+            # data will arrive. Do not buffer anything else.
+            self.config.logger.debug(
+                "Ignoring data received after the end of the inbound input.",
+            )
+            return []
+
         self.config.logger.trace(
             "Process received data on connection. Received data: %r", data,
         )
 
-        events: list[Event] = []
         self.incoming_buffer.add_data(data)
         self.incoming_buffer.max_frame_size = self.max_inbound_frame_size
 
+        return self._process_incoming_buffer()
+
+    def receive_end_of_input(self) -> list[Event]:
+        """
+        Inform the connection that no more inbound data will arrive.
+
+        Callers that know the inbound byte stream has ended (for example
+        because the transport signalled EOF) should call this method once all
+        received data has been passed to :meth:`receive_data
+        <h2.connection.H2Connection.receive_data>`. It lets h2 decide whether
+        the input it has seen is complete instead of leaving a partially
+        received frame or an unterminated header block pending forever.
+
+        If the input ends exactly at a frame boundary, this method returns
+        normally. Any complete frames that are still buffered are processed
+        first, and the events they produce are returned in frame order, after
+        the events previously returned by :meth:`receive_data
+        <h2.connection.H2Connection.receive_data>`.
+
+        If the input was truncated, an :class:`IncompleteInputError
+        <h2.exceptions.IncompleteInputError>` is raised. Its ``offset``
+        attribute is the position in the input of the first missing byte and
+        its ``stream_id`` attribute identifies the stream concerned. Two
+        subclasses distinguish the kinds of truncation:
+        :class:`IncompleteFrameError <h2.exceptions.IncompleteFrameError>` for
+        a partially received frame (or preamble) and
+        :class:`IncompleteHeaderBlockError
+        <h2.exceptions.IncompleteHeaderBlockError>` for a header block whose
+        last frame arrived without the ``END_HEADERS`` flag.
+
+        Calling this method more than once is safe: repeated calls do not
+        deliver any event (and in particular no header events) again, and a
+        truncated input keeps reporting the same error.
+
+        After this method has been called, further data passed to
+        :meth:`receive_data <h2.connection.H2Connection.receive_data>` is not
+        buffered or processed.
+
+        .. versionadded:: 4.5.0
+
+        :returns: A list of events produced by any frames that were buffered
+            but not yet processed. Usually empty.
+        :raises IncompleteInputError: If the input does not end at a frame
+            boundary or a header block was left unterminated.
+        """
+        self.incoming_buffer.max_frame_size = self.max_inbound_frame_size
+
+        events: list[Event] = []
+        if not self.incoming_buffer.input_ended:
+            self.incoming_buffer.end_input()
+            events = self._process_incoming_buffer()
+
+        # This is checked on every call so that a truncated input reports the
+        # same first missing position and stream ID each time.
+        self.incoming_buffer.check_complete()
+        return events
+
+    @property
+    def input_ended(self) -> bool:
+        """
+        Whether the inbound input has been declared complete or truncated via
+        :meth:`receive_end_of_input
+        <h2.connection.H2Connection.receive_end_of_input>`.
+
+        After this becomes ``True`` the connection no longer accumulates or
+        processes new inbound data.
+
+        .. versionadded:: 4.5.0
+        """
+        return self.incoming_buffer.input_ended
+
+    def end_of_input(self) -> list[Event]:
+        """
+        Alias of :meth:`receive_end_of_input
+        <h2.connection.H2Connection.receive_end_of_input>`.
+
+        .. versionadded:: 4.5.0
+        """
+        return self.receive_end_of_input()
+
+    def end_inbound_data(self) -> list[Event]:
+        """
+        Alias of :meth:`receive_end_of_input
+        <h2.connection.H2Connection.receive_end_of_input>`.
+
+        .. versionadded:: 4.5.0
+        """
+        return self.receive_end_of_input()
+
+    def end_input(self) -> list[Event]:
+        """
+        Alias of :meth:`receive_end_of_input
+        <h2.connection.H2Connection.receive_end_of_input>`.
+
+        .. versionadded:: 4.5.0
+        """
+        return self.receive_end_of_input()
+
+    def receive_eof(self) -> list[Event]:
+        """
+        Alias of :meth:`receive_end_of_input
+        <h2.connection.H2Connection.receive_end_of_input>`.
+
+        .. versionadded:: 4.5.0
+        """
+        return self.receive_end_of_input()
+
+    def _process_incoming_buffer(self) -> list[Event]:
+        """
+        Process every complete frame currently in the inbound buffer.
+        """
+        events: list[Event] = []
         try:
             for frame in self.incoming_buffer:
                 events.extend(self._receive_frame(frame))

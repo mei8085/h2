@@ -12,7 +12,13 @@ from typing import TYPE_CHECKING
 from hyperframe.exceptions import InvalidDataError, InvalidFrameError
 from hyperframe.frame import ContinuationFrame, Frame, HeadersFrame, PushPromiseFrame
 
-from .exceptions import FrameDataMissingError, FrameTooLargeError, ProtocolError
+from .exceptions import (
+    FrameDataMissingError,
+    FrameTooLargeError,
+    IncompleteFrameError,
+    IncompleteHeaderBlockError,
+    ProtocolError,
+)
 
 if TYPE_CHECKING:  # pragma: no cover
     from ._typing import Buffer
@@ -41,13 +47,27 @@ class FrameBuffer:
         self._preamble_len = len(self._preamble)
         self._headers_buffer: list[HeadersFrame | ContinuationFrame | PushPromiseFrame] = []
 
+        #: Whether the caller has declared that no more inbound data will
+        #: arrive. Once set, further data may not be added.
+        self.input_ended = False
+
+        #: The total number of bytes that have been supplied to this buffer.
+        #: When the input is truncated this is the position of the first byte
+        #: that is missing.
+        self._input_bytes = 0
+
     def add_data(self, data: Buffer) -> None:
         """
         Add more data to the frame buffer.
 
         :param data: A bytestring containing the byte buffer.
         """
+        if self.input_ended:
+            msg = "Cannot add data after the input has ended."
+            raise ProtocolError(msg)
+
         data_view = memoryview(data)
+        intake = len(data_view)
 
         if self._preamble_len:
             data_len = len(data_view)
@@ -62,6 +82,49 @@ class FrameBuffer:
             self._preamble = self._preamble[of_which_preamble:]
 
         self._data += data_view
+        self._input_bytes += intake
+
+    def end_input(self) -> None:
+        """
+        Declare that no more inbound data will be added to this buffer.
+
+        This is idempotent: calling it more than once has no further effect.
+        """
+        self.input_ended = True
+
+    def check_complete(self) -> None:
+        """
+        Confirm that the data received so far ends at a frame boundary.
+
+        :raises IncompleteFrameError: If the input ends partway through the
+            HTTP/2 preamble or a frame.
+        :raises IncompleteHeaderBlockError: If the input ends after complete
+            frames but before a header block was terminated by ``END_HEADERS``.
+        """
+        # A partially received frame (or preamble) takes precedence: it is the
+        # first missing segment. ``_input_bytes`` is the position just past the
+        # last byte that was received.
+        if self._preamble_len or self._data:
+            stream_id: int | None = None
+            if len(self._data) >= 9:
+                try:
+                    frame, _ = Frame.parse_frame_header(memoryview(self._data[:9]))
+                except (InvalidDataError, InvalidFrameError):  # pragma: no cover
+                    # The residual bytes cannot be parsed as a frame header;
+                    # the stream is unknown.
+                    pass
+                else:
+                    stream_id = frame.stream_id
+            elif self._headers_buffer:
+                # Only part of the CONTINUATION frame header arrived; the open
+                # header block says which stream it belongs to.
+                stream_id = self._headers_buffer[0].stream_id
+            raise IncompleteFrameError(self._input_bytes, stream_id)
+
+        if self._headers_buffer:
+            raise IncompleteHeaderBlockError(
+                self._input_bytes, self._headers_buffer[0].stream_id,
+            )
 
     def _validate_frame_length(self, length: int) -> None:
         """

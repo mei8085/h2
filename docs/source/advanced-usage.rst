@@ -216,6 +216,71 @@ two-tuples.
 .. _RFC 7540: https://tools.ietf.org/html/rfc7540
 .. _an implementation: http://python-hyper.org/projects/priority/en/latest/
 
+End of Inbound Data
+-------------------
+
+.. versionadded:: 4.5.0
+
+HTTP/2 input is consumed frame by frame, so :meth:`receive_data
+<h2.connection.H2Connection.receive_data>` can only report what it has seen so
+far. If the transport ends partway through a frame, or between the frames of a
+header block that has not yet set the ``END_HEADERS`` flag, that partial input
+stays pending in the connection and the caller has no way to learn that no
+more data will arrive.
+
+Callers that know the inbound byte stream has ended (for example, because the
+socket returned EOF) should call :meth:`receive_end_of_input
+<h2.connection.H2Connection.receive_end_of_input>` once all received data has
+been passed to :meth:`receive_data <h2.connection.H2Connection.receive_data>`:
+
+.. code-block:: python
+
+    events = conn.receive_data(data)
+    # ... the peer closes the connection ...
+    try:
+        events += conn.receive_end_of_input()
+    except h2.exceptions.IncompleteInputError as e:
+        print(f"truncated input at byte {e.offset} on stream {e.stream_id}")
+
+If the input ended at a frame boundary, this method returns normally and
+processes any complete frames that were still buffered, returning their events
+in frame order. If the input ended partway through, it raises an
+:class:`IncompleteInputError <h2.exceptions.IncompleteInputError>`. There are
+two subclasses that distinguish the two cases:
+
+- :class:`IncompleteFrameError <h2.exceptions.IncompleteFrameError>`: the
+  input ended partway through a frame header or frame body (or partway through
+  the connection preamble).
+- :class:`IncompleteHeaderBlockError <h2.exceptions.IncompleteHeaderBlockError>`:
+  a header block was received but not terminated by a frame with the
+  ``END_HEADERS`` flag.
+
+Both errors carry two attributes:
+
+- :attr:`offset <h2.exceptions.IncompleteInputError.offset>` is the position
+  in the input of the first missing byte, that is the number of bytes that were
+  received before the input ended.
+- :attr:`stream_id <h2.exceptions.IncompleteInputError.stream_id>` is the
+  stream ID of the incomplete frame or header block, or ``None`` when it is not
+  known (for example when fewer than nine bytes of a frame header were
+  received).
+
+It is safe to call this method repeatedly: it does not deliver any event
+(and in particular no header events) more than once, and a truncated input
+keeps reporting the same first missing position and stream ID. After it has
+been called, any further data passed to :meth:`receive_data
+<h2.connection.H2Connection.receive_data>` is ignored rather than accumulated,
+so a connection whose input has ended does not keep growing its inbound
+buffer.
+
+The method is also available as :meth:`end_of_input
+<h2.connection.H2Connection.end_of_input>`, :meth:`end_inbound_data
+<h2.connection.H2Connection.end_inbound_data>`, :meth:`end_input
+<h2.connection.H2Connection.end_input>` and :meth:`receive_eof
+<h2.connection.H2Connection.receive_eof>`. The :attr:`input_ended
+<h2.connection.H2Connection.input_ended>` property reports whether the input
+has ended.
+
 Flow Control
 ------------
 
