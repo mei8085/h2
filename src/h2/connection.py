@@ -379,6 +379,12 @@ class H2Connection:
         # Buffer for incoming data.
         self.incoming_buffer = FrameBuffer(server=not self.config.client_side)
 
+        # Set once the connection has been terminated because of a protocol
+        # error. From that point on, no inbound data is processed or stored
+        # any more: the peer may still send data, but we have already told it
+        # to go away and buffering further bytes would be wasted memory.
+        self._inbound_terminated_by_error = False
+
         # A private variable to store a sequence of received header frames
         # until completion.
         self._header_frames: list[Frame] = []
@@ -1512,6 +1518,17 @@ class H2Connection:
         )
 
         events: list[Event] = []
+
+        if self._inbound_terminated_by_error:
+            # The connection has already been torn down because of a protocol
+            # error: the peer has been told to go away. Keep discarding
+            # whatever it still sends instead of buffering it (which could be
+            # arbitrarily much) or emitting further error notifications.
+            self.config.logger.trace(
+                "Ignoring data received after connection termination",
+            )
+            return events
+
         self.incoming_buffer.add_data(data)
         self.incoming_buffer.max_frame_size = self.max_inbound_frame_size
 
@@ -1585,7 +1602,17 @@ class H2Connection:
         """
         Terminate the connection early. Used in error handling blocks to send
         GOAWAY frames.
+
+        This is only ever reached once per connection: after the first call
+        :meth:`receive_data` stops processing and storing inbound data, so no
+        further error can trigger a second GOAWAY.
         """
+        self._inbound_terminated_by_error = True
+
+        # Drop anything the peer has sent that we will not process any more,
+        # including any part of the frame that triggered the error.
+        self.incoming_buffer.discard_buffered_data()
+
         f = GoAwayFrame(0)
         f.last_stream_id = self.highest_inbound_stream_id
         f.error_code = error_code
@@ -2003,6 +2030,9 @@ class H2Connection:
         if SettingCodes.MAX_FRAME_SIZE in changes:
             setting = changes[SettingCodes.MAX_FRAME_SIZE]
             self.max_inbound_frame_size = setting.new_value
+            # Frames that follow the ACK in the same receive_data() call are
+            # checked against the new limit too, not just the next call.
+            self.incoming_buffer.max_frame_size = setting.new_value
 
         if SettingCodes.HEADER_TABLE_SIZE in changes:
             setting = changes[SettingCodes.HEADER_TABLE_SIZE]

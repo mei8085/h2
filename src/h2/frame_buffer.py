@@ -63,6 +63,17 @@ class FrameBuffer:
 
         self._data += data_view
 
+    def discard_buffered_data(self) -> None:
+        """
+        Discard all buffered inbound data.
+
+        Used once the connection has been torn down: any bytes still buffered
+        (including the header buffer of a partially received header block)
+        will never be processed and should not be retained.
+        """
+        self._data.clear()
+        self._headers_buffer = []
+
     def _validate_frame_length(self, length: int) -> None:
         """
         Confirm that the frame is an appropriate length.
@@ -135,13 +146,17 @@ class FrameBuffer:
             msg = f"Received frame with invalid header: {err!s}"
             raise ProtocolError(msg) from err
 
+        # Confirm the frame has an appropriate length as soon as the frame
+        # header has arrived. It would be tempting to wait until the whole
+        # body is buffered, but a peer may announce a huge frame that we are
+        # going to reject anyway: buffering its body first would let the peer
+        # make us hold megabytes (up to 16MiB per connection) for nothing.
+        self._validate_frame_length(length)
+
         # Next, check that we have enough length to parse the frame body. If
         # not, bail, leaving the frame header data in the buffer for next time.
         if len(self._data) < length + 9:
             raise StopIteration
-
-        # Confirm the frame has an appropriate length.
-        self._validate_frame_length(length)
 
         # Try to parse the frame body
         try:

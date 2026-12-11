@@ -40,6 +40,45 @@ class TestFrameBuffer:
         assert buffer._data is data
         assert buffer._data == frame
 
+    def test_oversize_frame_is_rejected_from_header_alone(self) -> None:
+        """
+        A frame whose header announces an oversize length is rejected without
+        any of its body being present.
+        """
+        buffer = h2.frame_buffer.FrameBuffer()
+        buffer.max_frame_size = 16384
+
+        # A DATA frame header announcing a 16385-byte body, with no body.
+        frame = hyperframe.frame.DataFrame(1).serialize()
+        buffer.add_data(b"\x00\x40\x01" + frame[3:9])
+
+        with pytest.raises(h2.exceptions.FrameTooLargeError):
+            next(buffer)
+
+    def test_discard_buffered_data_empties_all_buffers(self) -> None:
+        """
+        ``discard_buffered_data`` drops both the byte buffer and any partially
+        received header block.
+        """
+        buffer = h2.frame_buffer.FrameBuffer()
+        buffer.max_frame_size = 16384
+
+        headers = hyperframe.frame.HeadersFrame(1)
+        headers.data = b"header block"
+        buffer.add_data(headers.serialize())
+        with pytest.raises(StopIteration):
+            next(buffer)  # Start a header block; it is now cached internally.
+        # Some further partial data is left in the byte buffer.
+        buffer.add_data(b"\x00\x00")
+
+        assert buffer._data == b"\x00\x00"
+        assert buffer._headers_buffer
+
+        buffer.discard_buffered_data()
+
+        assert not buffer._data
+        assert not buffer._headers_buffer
+
 
 class TestBasicClient:
     """
@@ -908,6 +947,43 @@ class TestBasicClient:
         with pytest.raises(h2.exceptions.ProtocolError):
             c.receive_data(data.serialize())
 
+    def test_larger_frame_allowed_after_settings_ack_in_same_data(self, frame_factory) -> None:
+        """
+        A frame larger than the old max frame size, but allowed by the new one,
+        is accepted when it follows the SETTINGS ACK in the same chunk of data,
+        including when only its frame header arrives with the ACK.
+        """
+        frame_factory.refresh_encoder()
+        c = h2.connection.H2Connection()
+        c.initiate_connection()
+        c.send_headers(1, self.example_request_headers, end_stream=True)
+        headers_frame = frame_factory.build_headers_frame(
+            headers=self.example_response_headers,
+        )
+        c.receive_data(headers_frame.serialize())
+        c.update_settings({h2.settings.SettingCodes.MAX_FRAME_SIZE: 50000})
+        c.increment_flow_control_window(increment=100000)
+        c.increment_flow_control_window(increment=100000, stream_id=1)
+
+        settings_ack = frame_factory.build_settings_frame({}, ack=True)
+        data = frame_factory.build_data_frame(data=b"\x00" * 40000).serialize()
+
+        events = c.receive_data(settings_ack.serialize() + data)
+
+        assert len(events) == 2
+        assert isinstance(events[0], h2.events.SettingsAcknowledged)
+        assert isinstance(events[1], h2.events.DataReceived)
+        assert events[1].flow_controlled_length == 40000
+
+        # The same holds when only the frame header arrives with the ACK.
+        c.update_settings({h2.settings.SettingCodes.MAX_FRAME_SIZE: 60000})
+        c.receive_data(settings_ack.serialize() + data[:9])
+        events = c.receive_data(data[9:])
+
+        assert len(events) == 1
+        assert isinstance(events[0], h2.events.DataReceived)
+        assert events[0].flow_controlled_length == 40000
+
     def test_cookies_are_joined_on_push(self, frame_factory) -> None:
         """
         RFC 7540 Section 8.1.2.5 requires that we join multiple Cookie headers
@@ -1602,6 +1678,109 @@ class TestBasicServer:
             last_stream_id=1, error_code=h2.errors.ErrorCodes.FRAME_SIZE_ERROR,
         )
         assert c.data_to_send() == expected_frame.serialize()
+
+    def test_oversize_frame_rejected_before_body_arrives(self, frame_factory) -> None:
+        """
+        An oversize frame is rejected as soon as its 9-byte frame header
+        arrives, without waiting for (or buffering) any of the frame body.
+        """
+        c = h2.connection.H2Connection(config=self.server_config)
+        c.receive_data(frame_factory.preamble())
+        h = frame_factory.build_headers_frame(self.example_request_headers)
+        c.receive_data(h.serialize())
+        c.clear_outbound_data_buffer()
+
+        # Only the 9-byte header of a DATA frame announcing the largest
+        # possible length (2**24 - 1), but none of its body.
+        data_frame = frame_factory.build_data_frame(b"\x01" * 17000)
+        header = b"\xff\xff\xff" + data_frame.serialize()[3:9]
+
+        with pytest.raises(h2.exceptions.FrameTooLargeError):
+            c.receive_data(header)
+
+        expected_frame = frame_factory.build_goaway_frame(
+            last_stream_id=1, error_code=h2.errors.ErrorCodes.FRAME_SIZE_ERROR,
+        )
+        assert c.data_to_send() == expected_frame.serialize()
+
+        # Nothing of the rejected frame is kept around.
+        assert not c.incoming_buffer._data
+
+    def test_oversize_frame_header_does_not_need_any_body(self, frame_factory) -> None:
+        """
+        A frame header announcing an oversize length is rejected even when the
+        header is split across two receive_data() calls and no body byte is
+        ever sent.
+        """
+        c = h2.connection.H2Connection(config=self.server_config)
+        c.receive_data(frame_factory.preamble())
+        h = frame_factory.build_headers_frame(self.example_request_headers)
+        c.receive_data(h.serialize())
+        c.clear_outbound_data_buffer()
+
+        data_frame = frame_factory.build_data_frame(b"")
+        header = b"\x00\x40\x01" + data_frame.serialize()[3:9]  # 16385 bytes
+
+        # Only 8 of the 9 header bytes: nothing can be decided yet.
+        c.receive_data(header[:8])
+        assert not c.data_to_send()
+
+        with pytest.raises(h2.exceptions.FrameTooLargeError):
+            c.receive_data(header[8:])
+
+        expected_frame = frame_factory.build_goaway_frame(
+            last_stream_id=1, error_code=h2.errors.ErrorCodes.FRAME_SIZE_ERROR,
+        )
+        assert c.data_to_send() == expected_frame.serialize()
+
+    def test_error_termination_notifies_only_once(self, frame_factory) -> None:
+        """
+        After an oversize frame has torn the connection down, further inbound
+        data neither emits another GOAWAY nor accumulates in the buffer.
+        """
+        c = h2.connection.H2Connection(config=self.server_config)
+        c.receive_data(frame_factory.preamble())
+        h = frame_factory.build_headers_frame(self.example_request_headers)
+        c.receive_data(h.serialize())
+        c.clear_outbound_data_buffer()
+
+        data_frame = frame_factory.build_data_frame(b"\x01" * 17000)
+        with pytest.raises(h2.exceptions.FrameTooLargeError):
+            c.receive_data(data_frame.serialize())
+
+        expected_frame = frame_factory.build_goaway_frame(
+            last_stream_id=1, error_code=h2.errors.ErrorCodes.FRAME_SIZE_ERROR,
+        )
+        assert c.data_to_send() == expected_frame.serialize()
+
+        # More data arrives after the failure: no second GOAWAY, no buffering,
+        # no events, and no further exceptions.
+        events = c.receive_data(data_frame.serialize() * 3)
+        assert not events
+        assert not c.data_to_send()
+        assert not c.incoming_buffer._data
+
+    def test_valid_frames_still_delivered_in_order_after_receive(self, frame_factory) -> None:
+        """
+        Frames of a legal length are still only delivered once fully received,
+        in protocol order, in the same receive_data() call.
+        """
+        c = h2.connection.H2Connection(config=self.server_config)
+        c.receive_data(frame_factory.preamble())
+        h = frame_factory.build_headers_frame(self.example_request_headers)
+        c.receive_data(h.serialize())
+        c.clear_outbound_data_buffer()
+
+        ping = frame_factory.build_ping_frame(b"12345678")
+        data_frame = frame_factory.build_data_frame(b"hello")
+        payload = ping.serialize() + data_frame.serialize()
+
+        events = c.receive_data(payload)
+        assert [type(e) for e in events] == [
+            h2.events.PingReceived,
+            h2.events.DataReceived,
+        ]
+        assert events[1].data == b"hello"
 
     def test_cannot_receive_new_streams_over_limit(self, frame_factory) -> None:
         """
